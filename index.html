@@ -780,6 +780,7 @@
 
   <div id="introBody"></div>
   <p class="tiphint" id="tipHint">Tap any card to show more.</p>
+  <div id="staleBody"></div>
   <div id="alertBody"></div>
   <div id="homeBody"></div>
 
@@ -3594,18 +3595,94 @@
      keyless endpoint. Nothing is proxied. */
   /* Google and CDC both return a JSON body explaining a 400. Reading it
      turns "Service returned 400" into something a person can act on \u2014
-     an unsupported location reads very differently from a bad key. */
+     an unsupported location reads very differently from a bad key.
+     Open-Meteo puts its explanation in "reason" instead ("The service
+     is overloaded"). The status rides along on the error so callers
+     can tell a passing outage (5xx, 429) from a request that will
+     never work (other 4xx). */
   function j(url, opts) {
     return fetch(url, opts || {}).then(function (r) {
       if (r.ok) return r.json();
+      function bad(msg) {
+        var err = new Error(msg || ('Service returned ' + r.status));
+        err.status = r.status;
+        throw err;
+      }
       return r.text().then(function (body) {
         var msg = '';
         try {
           var parsed = JSON.parse(body);
-          msg = (parsed.error && parsed.error.message) || parsed.message || '';
+          msg = (parsed.error && parsed.error.message) || parsed.message || parsed.reason || '';
         } catch (e) { /* not JSON, fall back to the status */ }
-        throw new Error(msg || ('Service returned ' + r.status));
-      }, function () { throw new Error('Service returned ' + r.status); });
+        bad(typeof msg === 'string' ? msg : '');
+      }, function () { bad(''); });
+    });
+  }
+
+  /* A passing outage (the server is overloaded, or the phone dropped
+     signal for a second) often clears within seconds, so try again a
+     couple of times before giving up. Anything else (a 400, a bad key)
+     would fail the same way every time, so it fails straight away. */
+  function isTransient(e) { return !e || !e.status || e.status === 429 || e.status >= 500; }
+  function jRetry(url, opts, waits) {
+    waits = waits || [1500, 4000];
+    return j(url, opts).catch(function (e) {
+      if (!waits.length || !isTransient(e)) throw e;
+      return new Promise(function (res) { setTimeout(res, waits[0]); })
+        .then(function () { return jRetry(url, opts, waits.slice(1)); });
+    });
+  }
+
+  /* The forecast is the one request the page can't do without, so the
+     last good one for each of the three most recent places is kept on
+     this device. When Open-Meteo is down, the page shows that copy,
+     clearly labelled, instead of an empty page with an error. 48 hours
+     is the cutoff: the request covers three past days and seven ahead,
+     so a copy that old still has today in it. */
+  var WX_CACHE_KEY = 'morningbrief.wx.v1';
+  var WX_CACHE_MAX_AGE = 48 * 3600 * 1000;
+  function wxCacheId(place) { return place.lat.toFixed(2) + ',' + place.lon.toFixed(2); }
+  function readWxCache() {
+    try { return JSON.parse(localStorage.getItem(WX_CACHE_KEY)) || {}; } catch (e) { return {}; }
+  }
+  function saveWx(place, wx) {
+    var all = readWxCache(), id = wxCacheId(place);
+    all[id] = { at: Date.now(), wx: wx };
+    Object.keys(all).sort(function (a, b) { return all[b].at - all[a].at; })
+      .slice(3).forEach(function (k) { delete all[k]; });
+    try { localStorage.setItem(WX_CACHE_KEY, JSON.stringify(all)); } catch (e) {
+      // Storage full: keeping just this place beats keeping nothing.
+      try { var one = {}; one[id] = all[id]; localStorage.setItem(WX_CACHE_KEY, JSON.stringify(one)); } catch (e2) {}
+    }
+  }
+  function savedWx(place) {
+    var hit = readWxCache()[wxCacheId(place)];
+    if (!hit || !hit.wx || !hit.at || Date.now() - hit.at > WX_CACHE_MAX_AGE) return null;
+    return hit;
+  }
+
+  /* "Service returned 503" doesn't say whose service, or whether it is
+     worth waiting. This says who is down, and that it isn't the phone. */
+  function forecastTrouble(e) {
+    var who = 'Open-Meteo, the free forecast service this page uses,';
+    var s = e && e.status;
+    if (s === 429) return who + ' is getting too many requests right now.';
+    if (s >= 500) {
+      return who + ' is ' + (/overload/i.test(e.message || '') ? 'overloaded'
+        : 'having trouble (error ' + s + ')') + ' right now. This is on their end.';
+    }
+    if (!s) return 'Could not reach Open-Meteo, the free forecast service this page uses. Check your connection.';
+    return who + ' turned down the request: ' + e.message;
+  }
+  function forecastFor(place) {
+    return jRetry(wxUrl(place.lat, place.lon, place.tz, 3)).then(function (wx) {
+      saveWx(place, wx);
+      return { wx: wx, stale: null };
+    }, function (e) {
+      var why = forecastTrouble(e);
+      var saved = isTransient(e) ? savedWx(place) : null;
+      if (saved) return { wx: saved.wx, stale: { at: saved.at, why: why } };
+      throw new Error(isTransient(e) ? why + ' Try again in a few minutes.' : why);
     });
   }
 
@@ -3639,7 +3716,7 @@
     host.classList.add('busy');
 
     var jobs = [
-      j(wxUrl(place.lat, place.lon, place.tz, 3)),
+      forecastFor(place),
       j('https://air-quality-api.open-meteo.com/v1/air-quality?latitude=' + place.lat
         + '&longitude=' + place.lon + '&timezone=' + encodeURIComponent(place.tz || 'auto')
         + '&hourly=pm2_5,ozone,us_aqi&forecast_days=5&past_days=1').catch(function () { return null; }),
@@ -3662,10 +3739,13 @@
     ];
 
     Promise.all(jobs).then(function (r) {
-      state.home = { wx: r[0], aq: r[1], alerts: r[2], kp: r[3], pollen: null, airGoogle: null,
-                     current: r[0].current || null,
+      var wx = r[0].wx, stale = r[0].stale;
+      state.home = { wx: wx, aq: r[1], alerts: r[2], kp: r[3], pollen: null, airGoogle: null,
+                     // A saved copy's "current conditions" are hours old
+                     // by definition, so it doesn't get to claim "Right Now".
+                     current: stale ? null : (wx.current || null), stale: stale,
                      water: null, virus: null, flag: null, ebird: null };
-      state.tz = r[0].timezone || place.tz || 'America/Detroit';
+      state.tz = wx.timezone || place.tz || 'America/Detroit';
       store.place = place;
       store.recents = [place].concat((store.recents || []).filter(function (x) {
         return Math.abs(x.lat - place.lat) > 0.02 || Math.abs(x.lon - place.lon) > 0.02;
@@ -3678,7 +3758,7 @@
       // Water arrives on its own schedule: a tile appears if a gauge or
       // buoy turns out to be near, and nothing appears if you are inland.
       if (on('water')) {
-        waterFor(place, r[0].timezone).then(function (w) {
+        waterFor(place, wx.timezone).then(function (w) {
           if (!w || !state.home || state.home.error) return;
           state.home.water = w; renderHome();
         });
@@ -3690,7 +3770,7 @@
         });
       }
       if (on('flag')) {
-        flagFor(place, dateStrIn(r[0].timezone || place.tz, 0)).then(function (ff) {
+        flagFor(place, dateStrIn(wx.timezone || place.tz, 0)).then(function (ff) {
           if (!ff || !state.home || state.home.error) return;
           state.home.flag = ff; renderHome();
         });
@@ -5769,6 +5849,30 @@
     }
     host.appendChild(g);
   }
+  /* Its own slot above the alerts, rather than inside alertBody, so it
+     shows in the multi-day view too, which never touches alertBody. */
+  function renderStale(p) {
+    var slot = document.getElementById('staleBody');
+    if (!slot) return;
+    slot.innerHTML = '';
+    if (!p || p.error || !p.stale) return;
+    var tz = state.tz, at = new Date(p.stale.at), when;
+    try {
+      var day = function (dt) {
+        return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(dt);
+      };
+      when = new Intl.DateTimeFormat('en-US', day(at) === day(new Date())
+        ? { timeZone: tz, hour: 'numeric', minute: '2-digit' }
+        : { timeZone: tz, weekday: 'short', hour: 'numeric', minute: '2-digit' }).format(at);
+    } catch (e) { when = at.toLocaleString(); }
+    slot.appendChild(card({ alert: true, icon: '🕒',
+      iconUrls: [[iconUrl('lucide', 'clock')], null],
+      bold: 'Saved forecast from ' + when,
+      det: ' (live forecast unavailable)',
+      tip: p.stale.why + ' This is the last forecast this device saved. '
+        + 'Reload the page in a few minutes to get a fresh one.' }));
+  }
+
   function fail(host, msg) {
     host.innerHTML = '';
     var e = document.createElement('div'); e.className = 'card flat alert'; e.textContent = msg; host.appendChild(e);
@@ -6137,6 +6241,7 @@
       if (c.classList && c.classList.contains('dragging')) document.body.removeChild(c);
     });
     var host = document.getElementById('homeBody'), p = state.home;
+    renderStale(p);
     if (!state.place) { host.innerHTML = ''; return; }
     if (!p) return skeleton(host, 5, 6);
     if (p.error) return fail(host, p.error);
